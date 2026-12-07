@@ -6,6 +6,7 @@ import requests
 import pathlib
 import subprocess
 SCRIPT_DIR = pathlib.Path(__file__).parent.resolve()
+REPO_DIR = str((SCRIPT_DIR / "../..").resolve())  # repo root (assets/utils -> root)
 
 #pip install --upgrade instagrapi
 
@@ -16,7 +17,24 @@ DEST_ROOT = str((SCRIPT_DIR / "../images").resolve())  # Ensure DEST_ROOT is rel
 MEDIA_FOLDER = "instagram"
 METADATA_FILE = "instagram.json"
 SECRETS_FILE = "secrets"
+GIT_BRANCH = "master"
 ###################
+
+
+def git(*args):
+    # Always run git inside the repo, regardless of the cwd (cron starts in $HOME)
+    subprocess.run(["git", *args], cwd=REPO_DIR, check=True)
+
+
+################ GIT SYNC ####################
+# Force pull: make the local repo exactly match origin before touching anything
+try:
+    git("fetch", "origin")
+    git("reset", "--hard", f"origin/{GIT_BRANCH}")
+    print(f"⬇️ Synced with origin/{GIT_BRANCH}")
+except Exception as e:
+    print(f"⚠️ Error during force pull: {e}")
+    raise SystemExit(1)
 
 
 ################ CREDENTIALS ################
@@ -48,7 +66,7 @@ cl.login(USERNAME, PASSWORD)
 user_id = cl.user_id_from_username(USERNAME)
 
 MEDIA_FOLDER_FULL = os.path.join(DEST_ROOT, MEDIA_FOLDER)
-METADATA_FILE_FULL = os.path.join(DEST_ROOT, MEDIA_FOLDER_FULL, METADATA_FILE)
+METADATA_FILE_FULL = os.path.join(MEDIA_FOLDER_FULL, METADATA_FILE)
 
 if not os.path.exists(DEST_ROOT):
     raise FileNotFoundError(f"Destination root directory '{DEST_ROOT}' does not exist.")
@@ -75,10 +93,6 @@ for _ in range(max_pages):
         break
     time.sleep(1)  # to avoid rate-limiting
 
-# Get already downloaded post PKs by scanning filenames
-existing_files = os.listdir(MEDIA_FOLDER_FULL)
-downloaded_pks = {f.split("__")[0] for f in existing_files if "__" in f and f.endswith(".jpg")}
-
 
 ################## DOWNLOAD ##################
 
@@ -103,7 +117,6 @@ for media in all_medias:
         print(f"⏭️ Skipping already downloaded post {pk}")
         continue
 
-    # Download images logic here...
     image_candidates = []
     if media.resources:
         for resource in media.resources:
@@ -113,22 +126,29 @@ for media in all_medias:
         url = str(media.thumbnail_url or media.image_versions2.candidates[0].url)
         image_candidates.append(url)
 
+    all_ok = True
     for i, url in enumerate(image_candidates, 1):
         filename = f"{pk}__{i}.jpg"
         filepath = os.path.join(MEDIA_FOLDER_FULL, filename)
         try:
-            r = requests.get(url)
+            r = requests.get(url, timeout=30)
             if r.ok:
                 with open(filepath, 'wb') as f:
                     f.write(r.content)
                 new_downloads += 1
                 print(f"✅ Downloaded {filename}")
             else:
-                print(f"❌ Failed to download {filename}")
+                all_ok = False
+                print(f"❌ Failed to download {filename} (HTTP {r.status_code})")
         except Exception as e:
+            all_ok = False
             print(f"⚠️ Error downloading {filename}: {e}")
 
-    # Add metadata for this post
+    # Only record the post if every image downloaded, so failures get retried next run
+    if not all_ok:
+        print(f"↩️ Post {pk} incomplete, will retry next run")
+        continue
+
     metadata_by_pk[pk] = {
         "pk": pk,
         "taken_at": media.taken_at.isoformat(),
@@ -155,10 +175,12 @@ print(f"ℹ️ {new_downloads} new images downloaded.")
 ################ GIT PUSH ####################
 if new_downloads > 0:
     try:
-        subprocess.run(["git", "add", MEDIA_FOLDER_FULL, METADATA_FILE_FULL], check=True)
-        subprocess.run(["git", "commit", "-am", "New Instagram posts"], check=True)
-        subprocess.run(["git", "push"], check=True)
-        subprocess.run(["git", "push", "deploy"], check=True)
-        print("🚀 Changes pushed to 'deploy' branch.")
+        git("add", MEDIA_FOLDER_FULL, METADATA_FILE_FULL)
+        git("commit", "-m", "New Instagram posts")
+        git("push", "origin", GIT_BRANCH)
+        # deploy is a mirror of origin: overwrite it so it can never diverge
+        git("push", "--force", "deploy", GIT_BRANCH)
+        print("🚀 Changes pushed to origin and deploy.")
     except Exception as e:
         print(f"⚠️ Error during git push: {e}")
+        raise SystemExit(1)
